@@ -336,6 +336,24 @@ class TestMultiNodeWeightedSampler(TestCase):
 
             self.assertEqual(dataset_name, result["name"])
 
+    def test_tag_output_does_not_modify_reused_source_record(self) -> None:
+        # A dataset may return the same dictionary object in multiple streams.
+        record = {"input_ids": [1, 2]}
+        node = MultiNodeWeightedSampler(
+            {"train": IterableWrapper([record]), "validation": IterableWrapper([record])},
+            {"train": 1.0, "validation": 1.0},
+            stop_criteria=StopCriteria.ALL_DATASETS_EXHAUSTED,
+            rank=0,
+            world_size=1,
+            seed=0,
+            tag_output=True,
+        )
+
+        results = list(node)
+
+        self.assertEqual(record, {"input_ids": [1, 2]})
+        self.assertEqual({result["dataset_key"] for result in results}, {"train", "validation"})
+
     def test_multi_node_weighted_sampler_tag_output_non_dict_items(self) -> None:
         """Test MultiNodeWeightedSampler with tag_output=True for non-dictionary items"""
         non_dict_datasets = {f"ds{i}": IterableWrapper(range(i * 10, (i + 1) * 10)) for i in range(self._num_datasets)}
