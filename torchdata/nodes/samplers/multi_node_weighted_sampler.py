@@ -201,6 +201,7 @@ class MultiNodeWeightedSampler(BaseNode[T]):
         # If tag_output is True, add the dataset key to the output
         if self.tag_output:
             if isinstance(item, dict):  # type: ignore[used-before-def]
+                item = copy.copy(item)
                 item["dataset_key"] = key  # type: ignore[used-before-def]
             else:
                 item = {"dataset_key": key, "data": item}
