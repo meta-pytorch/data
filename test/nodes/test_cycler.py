@@ -170,9 +170,17 @@ class TestCycler(TestCase):
         # Verify cycles counter
         self.assertEqual(node._num_cycles, 2)
 
-        # Trying to iterate more should raise StopIteration
-        with self.assertRaises(StopIteration):
-            next(node)
+        # Exhausted iterators and restored end-of-stream checkpoints stay done.
+        exhausted_state = node.state_dict()
+        restored = Cycler(IterableWrapper(range(3)), max_cycles=2)
+        restored.reset(exhausted_state)
+        for exhausted in (node, restored):
+            with self.assertRaises(StopIteration):
+                next(exhausted)
+            self.assertEqual(exhausted.state_dict(), exhausted_state)
+
+        restored.reset()
+        self.assertEqual(list(restored), expected)
 
     def test_max_cycles_state_preservation(self) -> None:
         # Test that max_cycles is properly preserved in state

@@ -72,6 +72,9 @@ class Cycler(BaseNode[T]):
         Raises:
             StopIteration: If the source node is empty or max_cycles is reached.
         """
+        if self.max_cycles is not None and self._num_cycles >= self.max_cycles:
+            raise StopIteration
+
         try:
             item = next(self.source)
             self._has_started = True
