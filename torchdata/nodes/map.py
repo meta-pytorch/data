@@ -147,6 +147,7 @@ class _ParallelMapperIter(Iterator[T]):
         max_concurrent: Optional[int],
         snapshot_frequency: int,
         initial_state: Optional[Dict[str, Any]],
+        worker_init_fn: Optional[Callable[[int], None]] = None,
     ):
         self.source = source
         self.map_fn = map_fn
@@ -158,6 +159,9 @@ class _ParallelMapperIter(Iterator[T]):
 
         self._in_q: Union[queue.Queue, mp.Queue] = queue.Queue() if method == "thread" else mp_context.Queue()
         self._intermed_q: Union[queue.Queue, mp.Queue] = queue.Queue() if method == "thread" else mp_context.Queue()
+        init_q = None
+        if worker_init_fn is not None:
+            init_q = queue.Queue() if method == "thread" else mp_context.Queue()
         self._max_tasks = 2 * self.num_workers if max_concurrent is None else max_concurrent
         self._sem = threading.BoundedSemaphore(value=self._max_tasks)
 
@@ -203,6 +207,8 @@ class _ParallelMapperIter(Iterator[T]):
                     self._intermed_q,
                     self.map_fn,
                     self._stop,
+                    worker_init_fn,
+                    init_q,
                 )
 
         elif self.method == "process":
@@ -214,10 +220,32 @@ class _ParallelMapperIter(Iterator[T]):
                     self._intermed_q,
                     self.map_fn,
                     self._mp_stop,
+                    worker_init_fn,
+                    init_q,
                 )
                 self._workers.append(mp_context.Process(target=_apply_udf, args=_args, daemon=True))
-            for t in self._workers:
-                t.start()
+            try:
+                for t in self._workers:
+                    t.start()
+            except Exception:
+                self._shutdown()
+                raise
+
+        if init_q is not None:
+            # Startup messages have no source index and must not pass through the
+            # result sorter or release the semaphore used for in-flight items.
+            # Wait for every worker, including workers with no items to process.
+            try:
+                for _ in range(self.num_workers):
+                    try:
+                        result = init_q.get(timeout=ACK_TIMEOUT)
+                    except queue.Empty as exc:
+                        raise RuntimeError("Timed out waiting for ParallelMapper worker initialization") from exc
+                    if isinstance(result, ExceptionWrapper):
+                        result.reraise()
+            except Exception:
+                self._shutdown()
+                raise
 
         self._out_q = self._intermed_q
         if self.in_order:
@@ -342,6 +370,7 @@ class _ParallelMapperImpl(BaseNode[T]):
         multiprocessing_context: Optional[str] = None,
         max_concurrent: Optional[int] = None,
         snapshot_frequency: int = 1,
+        worker_init_fn: Optional[Callable[[int], None]] = None,
     ):
         super().__init__()
         assert method in ["thread", "process"]
@@ -359,6 +388,7 @@ class _ParallelMapperImpl(BaseNode[T]):
             raise ValueError(f"{max_concurrent=} should be a positive integer!")
         self.max_concurrent = max_concurrent
         self.snapshot_frequency = snapshot_frequency
+        self.worker_init_fn = worker_init_fn
         self._it: Optional[Union[_InlineMapperIter[T], _ParallelMapperIter[T]]] = None
 
     def reset(self, initial_state: Optional[Dict[str, Any]] = None):
@@ -386,6 +416,7 @@ class _ParallelMapperImpl(BaseNode[T]):
             max_concurrent=self.max_concurrent,
             snapshot_frequency=self.snapshot_frequency,
             initial_state=initial_state,
+            worker_init_fn=self.worker_init_fn,
         )
 
     def next(self) -> T:
@@ -432,6 +463,12 @@ class ParallelMapper(BaseNode[T]):
             max_concurrent (Optional[int]): The maximum number of concurrent items. Default is None (2 * num_workers).
             snapshot_frequency (int): The frequency at which to snapshot state. Default is 1.
             prebatch (Optional[int]): Optionally batch items before mapping. Default is None.
+            worker_init_fn (Optional[Callable[[int], None]]): Called once in each worker, with its
+                integer ID in ``[0, num_workers)``, before that worker applies ``map_fn``. Workers
+                are recreated on reset, including checkpoint restoration, so the callback runs
+                again. It is not called when ``num_workers=0``. Exceptions are propagated to the
+                caller during worker startup. With ``method="process"`` and a ``spawn`` or
+                ``forkserver`` context, the callback must be picklable. Default is None.
     """
 
     IT_STATE_KEY = "it_state"
@@ -447,9 +484,12 @@ class ParallelMapper(BaseNode[T]):
         max_concurrent: Optional[int] = None,
         snapshot_frequency: int = 1,
         prebatch: Optional[int] = None,
+        worker_init_fn: Optional[Callable[[int], None]] = None,
     ):
         super().__init__()
         assert method in ["thread", "process"]
+        if worker_init_fn is not None and not callable(worker_init_fn):
+            raise TypeError("worker_init_fn must be callable or None")
         self.num_workers = num_workers
         self.in_order = in_order
         self.method = method
@@ -477,6 +517,7 @@ class ParallelMapper(BaseNode[T]):
             multiprocessing_context=self.multiprocessing_context,
             max_concurrent=self.max_concurrent,
             snapshot_frequency=self.snapshot_frequency,
+            worker_init_fn=worker_init_fn,
         )
 
         if self.prebatch is None:
