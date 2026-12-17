@@ -175,6 +175,57 @@ Let's also compare this to torch.utils.data.DataLoader, as a sanity check.
     # [tensor([0, 1, 4]), tensor([ 9, 16, 25]), tensor([36, 49, 64]), tensor([ 81, 100, 121]), tensor([144, 169])]
 
 
+Worker initialization
+~~~~~~~~~~~~~~~~~~~~~
+
+Like ``DataLoader``, :class:`~torchdata.nodes.ParallelMapper` accepts a
+``worker_init_fn`` callback. Use it to initialize resources needed by ``map_fn``
+inside each worker, for example to configure process-local logging:
+
+.. code:: python
+
+    import logging
+    import torchdata.nodes as tn
+
+    def initialize_worker(worker_id):
+        logging.basicConfig(
+            level=logging.INFO,
+            format=f"worker {worker_id}: %(message)s",
+            force=True,
+        )
+
+    def map_sample(value):
+        logging.info("Processing %s", value)
+        return value ** 2
+
+    if __name__ == "__main__":
+        node = tn.ParallelMapper(
+            tn.IterableWrapper(range(10)),
+            map_sample,
+            num_workers=2,
+            method="process",
+            multiprocessing_context="spawn",
+            worker_init_fn=initialize_worker,
+        )
+        try:
+            print(list(tn.Loader(node)))
+        finally:
+            node.shutdown()
+
+The callback receives the worker ID (from zero to ``num_workers - 1``) and runs
+once per worker before that worker calls ``map_fn``. It also runs for thread
+workers, where process-global resources such as logging and default random
+number generators are shared; use thread-local resources when appropriate.
+There is no callback invocation with ``num_workers=0``.
+
+Resetting the mapper, including restoring a checkpoint, creates new workers and
+runs the callback again. Callback-created resources and random generator states
+are not part of the mapper's checkpoint. An exception in any initializer is
+propagated to the caller during startup, even if that worker has no input items.
+With ``spawn`` or ``forkserver``, define the callback at module scope so it can
+be pickled, as in the example above.
+
+
 IterableDatasets
 ~~~~~~~~~~~~~~~~
 
