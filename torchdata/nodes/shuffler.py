@@ -5,8 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import random
-from collections import deque
-from typing import Any, Deque, Dict, Optional, TypeVar
+from typing import Any, Dict, List, Optional, TypeVar
 
 from torchdata.nodes import BaseNode
 
@@ -52,7 +51,7 @@ class Shuffler(BaseNode[T]):
             raise ValueError("Buffer size must be at least 1")
         self.source = source_node
         self.buffer_size = buffer_size
-        self.buffer: Deque[T] = deque()
+        self.buffer: List[T] = []
         self.rng = random.Random(seed)
         self._initial_seed = seed
         self._num_yielded = 0
