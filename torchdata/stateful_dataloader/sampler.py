@@ -196,14 +196,18 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
         self.yielded = 0
         self.next_yielded = None
 
-    def __iter__(self):
-        self.yielded = 0
-        if self.next_yielded is not None:
-            self.yielded = self.next_yielded
-            self.next_yielded = None
-        it = super().__iter__()
-        for idx in itertools.islice(it, self.yielded, None):
-            self.yielded += 1
+    def __iter__(self) -> Iterator[int]:
+        # The loader can snapshot the new pass before it requests any indices.
+        self.yielded = self.next_yielded or 0
+        return self._iter_indices()
+
+    def _iter_indices(self) -> Iterator[int]:
+        # The loader may construct and discard an iterator during setup.
+        # Consume a restored position only when iteration actually starts.
+        start = self.next_yielded or 0
+        self.next_yielded = None
+        for count, idx in enumerate(itertools.islice(super().__iter__(), start, None), start + 1):
+            self.yielded = count
             yield idx
 
     def state_dict(self) -> Dict[str, Any]:

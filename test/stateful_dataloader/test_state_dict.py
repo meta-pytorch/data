@@ -1611,6 +1611,16 @@ class TestEndOfEpochBehavior_shard0(TestCase):
         restored.sampler.set_epoch(4)
         self.assertEqual(list(restored), list(loader))
 
+        # A checkpoint at the start of a fresh pass must not reuse the
+        # previous pass's cursor, even before the first batch is requested.
+        loader.sampler.set_epoch(5)
+        it = iter(loader)
+        start = loader.state_dict()
+        expected = list(it)
+        restored = make_loader()
+        restored.load_state_dict(start)
+        self.assertEqual(list(restored), expected)
+
 
 class TestNotStatefulSamplerSDL_shard0(TestCase):
     def get_map_dl(self, data_size, num_workers, batch_size, sampler_cls):
