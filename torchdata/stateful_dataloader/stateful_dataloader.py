@@ -57,7 +57,7 @@ from .incremental_state import (
     _IncrementalWorkerState,
     _WORKER_ID,
 )
-from .sampler import BatchSampler, RandomSampler
+from .sampler import BatchSampler, RandomSampler, StatefulDistributedSampler
 from .stateful import Stateful
 
 from .worker import _AckStartup, _worker_loop, try_to_deserialize, try_to_serialize
@@ -458,12 +458,27 @@ class StatefulDataLoader(DataLoader[_T_co]):
         self._initial_iter_for_state_dict = False
 
     def _get_iterator(self) -> "_StatefulBaseDataLoaderIter":
+        # Restoring a finished iterator also restores its sampler. Keep the
+        # epoch selected by the caller for the new pass in __iter__.
+        restart = None
+        if self.next_iter_state and self.next_iter_state[_ITERATOR_FINISHED]:
+            sampler = self._index_sampler
+            if isinstance(sampler, BatchSampler):
+                sampler = sampler.sampler
+            if isinstance(sampler, StatefulDistributedSampler):
+                restart = (sampler, sampler.epoch)
+
         it: _StatefulBaseDataLoaderIter
         if self.num_workers == 0:
             it = _StatefulSingleProcessDataLoaderIter(self, self.next_iter_state)
         else:
             self.check_worker_number_rationality()
             it = _StatefulMultiProcessingDataLoaderIter(self, self.next_iter_state)
+        if restart is not None:
+            sampler, epoch = restart
+            sampler.set_epoch(epoch)
+            # Without worker prefetch, the exhausted cursor is still pending.
+            sampler.next_yielded = None
         self.next_iter_state = None
         return it
 

@@ -19,6 +19,7 @@ import torch.utils.data
 from parameterized import parameterized
 from torch.testing._internal.common_utils import IS_MACOS, TEST_CUDA, TestCase
 from torchdata.stateful_dataloader import Stateful, StatefulDataLoader
+from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
 
 class DummyIterator(Iterator, Stateful):
@@ -1580,6 +1581,45 @@ class TestEndOfEpochBehavior_shard0(TestCase):
     @parameterized.expand(itertools.product([100], [0, 2], [1], [False, True]))
     def test_end_of_epoch_behavior(self, datasize, num_workers, batch_size, shuffle):
         self._run(datasize, num_workers, batch_size, shuffle)
+
+    @parameterized.expand([(0, None), (0, 2), (1, 2)])
+    def test_distributed_sampler_epoch_boundary(self, num_workers, batch_size):
+        data = list(range(20))
+
+        def make_loader():
+            sampler = StatefulDistributedSampler(data, num_replicas=2, rank=1, seed=17)
+            return StatefulDataLoader(data, sampler=sampler, num_workers=num_workers, batch_size=batch_size)
+
+        loader = make_loader()
+        loader.sampler.set_epoch(3)
+        it = iter(loader)
+        for _ in range(len(loader)):
+            next(it)
+        last = loader.state_dict()
+        self.assertRaises(StopIteration, next, it)
+        finished = loader.state_dict()
+
+        # The last batch has been returned, but this iterator still owes StopIteration.
+        restored = make_loader()
+        restored.load_state_dict(last)
+        self.assertEqual(list(restored), [])
+
+        # After exhaustion the next pass must respect the caller's shuffle epoch.
+        loader.sampler.set_epoch(4)
+        restored = make_loader()
+        restored.load_state_dict(finished)
+        restored.sampler.set_epoch(4)
+        self.assertEqual(list(restored), list(loader))
+
+        # A checkpoint at the start of a fresh pass must not reuse the
+        # previous pass's cursor, even before the first batch is requested.
+        loader.sampler.set_epoch(5)
+        it = iter(loader)
+        start = loader.state_dict()
+        expected = list(it)
+        restored = make_loader()
+        restored.load_state_dict(start)
+        self.assertEqual(list(restored), expected)
 
 
 class TestNotStatefulSamplerSDL_shard0(TestCase):
