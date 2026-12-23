@@ -7,7 +7,8 @@
 
 from typing import Any, Callable, Dict, Iterable, Iterator, Mapping, Optional, TypeVar
 
-from torch.utils.data import Sampler
+from torch import Generator, Tensor
+from torch.utils.data import RandomSampler, Sampler
 
 from torchdata.nodes.base_node import BaseNode, T
 
@@ -98,6 +99,11 @@ class SamplerWrapper(BaseNode[T]):
     IterableWrapper except it includes a hook to call set_epoch on the sampler,
     if it supports it.
 
+    For a non-stateful RandomSampler, use a dedicated explicit torch.Generator
+    for reproducible checkpoints. Restoring rewinds that generator and replays
+    the sampled prefix. Other consumers of the same generator can affect replay.
+    Checkpoints without generator state retain the previous skip-only behavior.
+
     Args:
         sampler (Sampler): Sampler to wrap.
         initial_epoch (int): initial epoch to set on the sampler
@@ -107,6 +113,8 @@ class SamplerWrapper(BaseNode[T]):
     NUM_YIELDED_KEY = "_num_yielded"
     EPOCH_KEY = "_epoch"
     SAMPLER_KEY = "_sampler"
+    GENERATOR_KEY = "_sampler_initial_generator_state"
+    GENERATOR_EXHAUSTED_KEY = "_sampler_generator_exhausted"
 
     def __init__(
         self,
@@ -121,9 +129,21 @@ class SamplerWrapper(BaseNode[T]):
         self._started = False
         self.epoch_updater = epoch_updater or self._default_epoch_updater
         self._it: Optional[Iterator[T]] = None
+        self._generator_state: Optional[Tensor] = None
+        self._generator_exhausted = False
+
+    def _get_generator(self) -> Optional[Generator]:
+        # Stateful samplers own their own checkpoint semantics. The generic
+        # fast-forward path can replay a RandomSampler with an explicit generator.
+        if isinstance(self.sampler, RandomSampler) and not isinstance(self.sampler, Stateful):
+            return self.sampler.generator
+        return None
 
     def reset(self, initial_state: Optional[Dict[str, Any]] = None):
         super().reset(initial_state)
+        generator = self._get_generator()
+        self._generator_state = None
+        self._generator_exhausted = False
         if initial_state is not None:
             self._num_yielded = initial_state[self.NUM_YIELDED_KEY]
             self.epoch = initial_state[self.EPOCH_KEY]
@@ -135,6 +155,11 @@ class SamplerWrapper(BaseNode[T]):
                 self.sampler.load_state_dict(initial_state[self.SAMPLER_KEY])
                 self._it = iter(self.sampler)  # type: ignore [assignment]
             else:
+                if generator is not None:
+                    if self.GENERATOR_KEY in initial_state:
+                        generator.set_state(initial_state[self.GENERATOR_KEY])
+                    # Older checkpoints lack this key; preserve existing fallback.
+                    self._generator_state = generator.get_state()
                 self._it = iter(self.sampler)
                 for i in range(self._num_yielded):
                     try:
@@ -144,6 +169,15 @@ class SamplerWrapper(BaseNode[T]):
                             f"Tried to fast-forward {self._num_yielded} items during init but "
                             f"hit StopIteration after {i} items, this is likely a bug or malformed state_dict"
                         )
+                if generator is not None and initial_state.get(self.GENERATOR_EXHAUSTED_KEY, False):
+                    # RandomSampler can consume a final randperm while raising
+                    # StopIteration. Replay that call for exhausted checkpoints.
+                    try:
+                        next(self._it)  # type: ignore [arg-type]
+                    except StopIteration:
+                        self._generator_exhausted = True
+                    else:
+                        raise ValueError("Exhausted sampler checkpoint still yields an item")
         else:
             self._num_yielded = 0
             if self._started:
@@ -152,11 +186,23 @@ class SamplerWrapper(BaseNode[T]):
             if hasattr(self.sampler, "set_epoch"):
                 self.sampler.set_epoch(self.epoch)
             self._it = iter(self.sampler)
-        self._started = False
+        self._started = self._generator_exhausted or (
+            generator is not None and initial_state is not None and self._num_yielded > 0
+        )
 
     def next(self) -> T:
+        if self._num_yielded == 0:
+            generator = self._get_generator()
+            if generator is not None:
+                # RandomSampler creates its permutation lazily on first next().
+                self._generator_state = generator.get_state()
         self._started = True
-        item = next(self._it)  # type: ignore [arg-type, union-attr]
+        try:
+            item = next(self._it)  # type: ignore [arg-type, union-attr]
+        except StopIteration:
+            if self._get_generator() is not None:
+                self._generator_exhausted = True
+            raise
         self._num_yielded += 1
         return item
 
@@ -167,6 +213,15 @@ class SamplerWrapper(BaseNode[T]):
         }
         if isinstance(self.sampler, Stateful):
             state_dict[self.SAMPLER_KEY] = self.sampler.state_dict()
+        else:
+            generator = self._get_generator()
+            if generator is not None:
+                state_dict[self.GENERATOR_KEY] = (
+                    generator.get_state()
+                    if self._generator_state is None or not self._started
+                    else self._generator_state.clone()
+                )
+                state_dict[self.GENERATOR_EXHAUSTED_KEY] = self._generator_exhausted
         return state_dict
 
     @classmethod
